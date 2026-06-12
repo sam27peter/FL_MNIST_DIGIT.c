@@ -1,5 +1,25 @@
+# Virtual Environment
 .venv/
+venv/
+ENV/
+
+# Python caching
 __pycache__/
-data/
 *.pyc
-.DS_Store
+*.pyo
+*.pyd
+
+# PyTorch/Data artifacts
+data/
+MNIST/
+
+# Telemetry Output Data (Keep the folder structure if you want, but ignore raw json runs)
+telemetry_data/*.json
+
+# IDE Settings
+.vscode/
+.idea/
+
+# Windows system files
+Thumbs.db
+Desktop.ini

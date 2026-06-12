@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import flwr as fl
 import numpy as np
+import sys
 from collections import OrderedDict
 from models.model import SimpleNeuralNet
 from utils.partition import get_client_loader
@@ -14,9 +15,8 @@ def set_model_parameters(model, parameters):
     state_dict = OrderedDict({k: torch.tensor(v) for k, v in params_dict})
     model.load_state_dict(state_dict, strict=True)
 
-
 class MNISTFlowerClient(fl.client.NumPyClient):
-    def __init__(self, client_id, distribution_type="IID"):
+    def __init__(self, client_id, distribution_type, strategy_type):
         self.client_id = client_id
         self.distribution_type = distribution_type
         
@@ -24,26 +24,18 @@ class MNISTFlowerClient(fl.client.NumPyClient):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model.to(self.device)
         
-        self.train_loader = get_client_loader(
-            client_id=self.client_id, 
-            distribution_type=self.distribution_type
-        )
-        
+        self.train_loader = get_client_loader(client_id=self.client_id, distribution_type=self.distribution_type)
         self.criterion = nn.CrossEntropyLoss()
         self.optimizer = torch.optim.Adam(self.model.parameters(), lr=0.003)
         
-        # 🎛️ FEDPROX HYPERPARAMETER
-        # mu = 0.0 means standard FedAvg. mu > 0.0 activates the proximal anchor!
-        self.mu = 0.01 
+        # Explicit mathematical constraint adjustment
+        self.mu = 0.01 if strategy_type.lower() == "fedprox" else 0.0 
 
     def get_parameters(self, config):
         return get_model_parameters(self.model)
 
     def fit(self, parameters, config):
-        # 1. Load the pristine global parameters from the server
         set_model_parameters(self.model, parameters)
-        
-        # 💾 Create a frozen deep copy of the global weights to act as our mathematical anchor
         global_weights = [param.clone().detach() for param in self.model.parameters()]
         
         self.model.train()
@@ -58,14 +50,12 @@ class MNISTFlowerClient(fl.client.NumPyClient):
             outputs = self.model(images)
             base_loss = self.criterion(outputs, labels)
             
-            # ⚓ CALCULATE THE PROXIMAL PENALTY TERM (The FedProx Magic)
             prox_penalty = 0.0
-            for param, global_param in zip(self.model.parameters(), global_weights):
-                prox_penalty += torch.norm(param - global_param) ** 2
-                
-            # Total Loss = Standard Loss + Managed Anchor Penalty
-            total_loss = base_loss + (self.mu / 2) * prox_penalty
+            if self.mu > 0.0:
+                for param, global_param in zip(self.model.parameters(), global_weights):
+                    prox_penalty += torch.norm(param - global_param) ** 2
             
+            total_loss = base_loss + (self.mu / 2) * prox_penalty
             total_loss.backward()
             self.optimizer.step()
             
@@ -77,10 +67,8 @@ class MNISTFlowerClient(fl.client.NumPyClient):
         epoch_loss = running_loss / len(self.train_loader)
         epoch_accuracy = (correct / total) * 100
         
-        # Calculate communication weight cost profile
         local_params = get_model_parameters(self.model)
-        total_bytes = sum([p.nbytes for p in local_params])
-        comm_cost_mb = total_bytes / (1024 * 1024)
+        comm_cost_mb = sum([p.nbytes for p in local_params]) / (1024 * 1024)
         
         # Build local confusion matrix snapshot
         conf_matrix = np.zeros((10, 10), dtype=int)
@@ -95,18 +83,12 @@ class MNISTFlowerClient(fl.client.NumPyClient):
                     
         conf_matrix_str = ",".join(map(str, conf_matrix.flatten()))
         
-        print(f" [Client {self.client_id + 1}] Optimized -> Loss: {epoch_loss:.4f} | Accuracy: {epoch_accuracy:.2f}%")
-        
-        return (
-            local_params, 
-            len(self.train_loader.dataset), 
-            {
-                "accuracy": epoch_accuracy,
-                "loss": epoch_loss,
-                "comm_cost_mb": comm_cost_mb,
-                "confusion_matrix": conf_matrix_str
-            }
-        )
+        return local_params, len(self.train_loader.dataset), {
+            "accuracy": epoch_accuracy,
+            "loss": epoch_loss,
+            "comm_cost_mb": comm_cost_mb,
+            "confusion_matrix": conf_matrix_str
+        }
 
     def evaluate(self, parameters, config):
         set_model_parameters(self.model, parameters)
@@ -114,7 +96,6 @@ class MNISTFlowerClient(fl.client.NumPyClient):
         loss = 0.0
         correct = 0
         total = 0
-        
         with torch.no_grad():
             for images, labels in self.train_loader:
                 images, labels = images.to(self.device), labels.to(self.device)
@@ -123,15 +104,18 @@ class MNISTFlowerClient(fl.client.NumPyClient):
                 _, predicted = torch.max(outputs.data, 1)
                 total += labels.size(0)
                 correct += (predicted == labels).sum().item()
-                
-        loss /= len(self.train_loader)
-        accuracy = (correct / total) * 100
+        return float(loss / len(self.train_loader)), len(self.train_loader.dataset), {"accuracy": (correct / total) * 100}
+
+if __name__ == "__main__":
+    if len(sys.argv) < 4:
+        print("❌ Usage: python client.py [client_id] [IID|Non-IID] [FedAvg|FedProx]")
+        sys.exit(1)
         
-        return float(loss), len(self.train_loader.dataset), {"accuracy": accuracy}
-
-
-def start_client_instance(client_id, distribution_type="IID"):
+    cid = int(sys.argv[1])
+    d_type = sys.argv[2]
+    s_type = sys.argv[3]
+    
     fl.client.start_numpy_client(
         server_address="127.0.0.1:8080", 
-        client=MNISTFlowerClient(client_id=client_id, distribution_type=distribution_type)
+        client=MNISTFlowerClient(client_id=cid, distribution_type=d_type, strategy_type=s_type)
     )
